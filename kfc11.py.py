@@ -8,7 +8,7 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 
-# =================== OUTILS ===================
+# ----------- OUTILS DE BASE -----------
 def get_last_price(ticker):
     try:
         data = yf.Ticker(ticker).history(period="1d")
@@ -38,10 +38,10 @@ def mini_analyse(note):
 
 def color_note(val):
     if isinstance(val, str): return ""
-    if val >= 16: return "background-color: #2ecc40; color: white;"    # Vert
-    elif val >= 14: return "background-color: #ffdc00; color: black;"  # Jaune
-    elif val >= 11: return "background-color: #ff851b; color: white;"  # Orange
-    else: return "background-color: #ff4136; color: white;"            # Rouge
+    if val >= 16: return "background-color: #2ecc40; color: white;"
+    elif val >= 14: return "background-color: #ffdc00; color: black;"
+    elif val >= 11: return "background-color: #ff851b; color: white;"
+    else: return "background-color: #ff4136; color: white;"
 
 # =================== BARÈMES SECTORIELS (EXTRAIT, A COMPLETER SI BESOIN) ===================
 SECTOR_BENCHMARKS = {
@@ -428,6 +428,7 @@ DEFAULT_SECTOR = "Technology"
 POINTS = {0: 0.6, 1: 1.3, 2: 1.9, 3: 2.5}
 CATEGORIES = {0: "Chocolate", 1: "Bronze", 2: "Silver", 3: "Gold"}
 
+# ----------- SCORING -----------
 def score_ratio(value, thresholds, reverse=False):
     if value is None: return 0
     if reverse:
@@ -447,52 +448,35 @@ def score_analyst(x):
     elif x > 1.5: return 2
     else: return 3
 
-def safe_extract(info, key, default=None):
-    return info.get(key, default)
-
-def analyze_ticker(ticker):
+# ----------- ANALYSE PAR TICKER -----------
+def analyze_ticker(ticker, sector_override=None, manual_inputs=None):
     info = yf.Ticker(ticker).info
     sector_detected = info.get("sector") or DEFAULT_SECTOR
-    ratios_asked = {}
-
-    # Sélection du secteur (menu si non trouvé)
-    if sector_detected not in SECTOR_BENCHMARKS:
-        sector = st.selectbox(
-            f"Secteur non reconnu pour {ticker}. Choisis un secteur :",
-            options=list(SECTOR_BENCHMARKS.keys()),
-            key=f"sector_select_{ticker}"
-        )
-    else:
-        sector = sector_detected
-
+    sector = sector_override if sector_override else sector_detected
+    if sector not in SECTOR_BENCHMARKS:
+        sector = DEFAULT_SECTOR
     benchmarks = SECTOR_BENCHMARKS.get(sector, SECTOR_BENCHMARKS[DEFAULT_SECTOR])
 
-    # Liste des ratios à traiter
     ratios_list = [
-        ("EBITDA", "ebitdaMargins", 0, 100),
-        ("Marge nette", "profitMargins", 0, 100),
-        ("D/E ratio", "debtToEquity", 0, 0.01),
-        ("Current ratio", "currentRatio", 0, 1),
-        ("Quick ratio", "quickRatio", 0, 1),
-        ("ROA", "returnOnAssets", 0, 100),
-        ("ROE", "returnOnEquity", 0, 100),
-        ("Analystes", "recommendationMean", 3, 1),
+        ("EBITDA", "ebitdaMargins", 0, 100, "ex: 23.0"),
+        ("Marge nette", "profitMargins", 0, 100, "ex: 15.3"),
+        ("D/E ratio", "debtToEquity", 0, 0.01, "ex: 1.3"),
+        ("Current ratio", "currentRatio", 0, 1, "ex: 1.2"),
+        ("Quick ratio", "quickRatio", 0, 1, "ex: 0.9"),
+        ("ROA", "returnOnAssets", 0, 100, "ex: 8.2"),
+        ("ROE", "returnOnEquity", 0, 100, "ex: 21.5"),
+        ("Analystes", "recommendationMean", 3, 1, "ex: 2.1 (1=achat fort, 5=vente)")
     ]
-
-    # ---- Correction : Toujours afficher l'input manuel si ratio absent ou incohérent ----
     d = {}
-    for (lab, k, defval, mult) in ratios_list:
-        v = info.get(k, None)
-        # Considérer None, 0, '', ou False comme manquant pour forcer l'input
-        if (v is None or v == 0 or v == '' or v is False):
-            v = st.number_input(
-                f"Valeur manquante ou douteuse pour {lab} ({ticker}), saisis-la :", 
-                key=f"{ticker}_{lab}", value=float(defval)
-            )
-            ratios_asked[lab] = v
+    for i, (lab, k, defval, mult, exemple) in enumerate(ratios_list):
+        if manual_inputs and lab in manual_inputs:
+            v = manual_inputs[lab]
+        else:
+            v = info.get(k, None)
+            if (v is None or v == 0 or v == '' or v is False):
+                v = defval
         d[lab] = round(v*mult, 3) if v is not None else None
 
-    # Scoring
     scores = [
         score_ratio(d["EBITDA"], benchmarks["ev_ebitda"], reverse=True),
         score_ratio(d["Marge nette"], benchmarks["margin"]),
@@ -504,33 +488,37 @@ def analyze_ticker(ticker):
         score_analyst(d["Analystes"])
     ]
 
-    labels = ["EBITDA", "Marge nette", "D/E ratio", "Current ratio", "Quick ratio", "ROA", "ROE", "Analystes"]
+    labels = [x[0] for x in ratios_list]
     points = [POINTS[s] for s in scores]
     cats = [CATEGORIES[s] for s in scores]
     note = sum(points)
-
     df_detail = pd.DataFrame({
         "Critère": labels,
         "Valeur": [d[k] for k in labels],
         "Score": cats,
         "Points": points,
     })
+    missing = []
+    for i, (lab, k, defval, mult, exemple) in enumerate(ratios_list):
+        if manual_inputs and lab in manual_inputs:
+            continue
+        v = info.get(k, None)
+        if (v is None or v == 0 or v == '' or v is False):
+            missing.append((lab, defval, exemple))
+    return df_detail, note, sector, missing
 
-    return df_detail, note, sector
-
-def get_note_and_sector(ticker):
-    try:
-        _, note, sector = analyze_ticker(ticker)
-        return note, sector
-    except Exception:
-        return None, None
-
-# ======================== APP ========================
+# ----------- APP STREAMLIT -----------
 st.title("📊 Classement de tickers US (scoring auto sectorisé)")
 st.caption("Ajoutez vos tickers, comparez-les et classez-les automatiquement selon leur note sectorisée.")
 
 if "tickers" not in st.session_state:
     st.session_state["tickers"] = []
+if "selected_ticker" not in st.session_state:
+    st.session_state["selected_ticker"] = None
+if "manual_inputs" not in st.session_state:
+    st.session_state["manual_inputs"] = {}
+if "sector_override" not in st.session_state:
+    st.session_state["sector_override"] = {}
 
 with st.form(key="add_ticker_form"):
     ticker = st.text_input("Entrez un ticker US (ex: AAPL)").upper()
@@ -542,60 +530,91 @@ with st.form(key="add_ticker_form"):
 
 if add_btn and ticker and ticker not in st.session_state["tickers"]:
     st.session_state["tickers"].append(ticker)
+    st.session_state["selected_ticker"] = ticker
+    st.session_state["manual_inputs"][ticker] = {}
+    st.session_state["sector_override"][ticker] = None
 if clear_btn:
     st.session_state["tickers"] = []
+    st.session_state["manual_inputs"] = {}
+    st.session_state["selected_ticker"] = None
+    st.session_state["sector_override"] = {}
 
-if st.session_state["tickers"]:
-    notes_data = []
-    for t in st.session_state["tickers"]:
-        note, secteur = get_note_and_sector(t)
-        if note is not None:
-            notes_data.append({
-                "Entreprise": t, 
-                "Secteur": secteur,
-                "Note sur 20": round(note, 2)
-            })
-        else:
-            notes_data.append({
-                "Entreprise": t,
-                "Secteur": "Non dispo",
-                "Note sur 20": "Erreur"
-            })
-    df_notes = pd.DataFrame(notes_data)
-    df_notes = df_notes.sort_values(by="Note sur 20", ascending=False)
+# ----------- Affichage tableau classement -----------
+notes_data = []
+for t in st.session_state["tickers"]:
+    df_detail, note, secteur, _ = analyze_ticker(
+        t, 
+        st.session_state["sector_override"].get(t), 
+        st.session_state["manual_inputs"].get(t)
+    )
+    notes_data.append({
+        "Entreprise": t, 
+        "Secteur": secteur,
+        "Note sur 20": round(note, 2)
+    })
+df_notes = pd.DataFrame(notes_data)
+df_notes = df_notes.sort_values(by="Note sur 20", ascending=False)
 
-    st.markdown("### Classement des entreprises")
-    if not df_notes.empty and df_notes["Note sur 20"].apply(lambda x: isinstance(x, (float, int))).any():
-        styled_df = df_notes.style.applymap(color_note, subset=["Note sur 20"])
-        st.dataframe(styled_df, use_container_width=True, height=280)
-    else:
-        st.dataframe(df_notes, use_container_width=True)
-    st.caption("Vous pouvez cliquer sur Clear pour effacer la liste.")
-
-    # Détail pour le dernier ticker ajouté
-    dernier = st.session_state["tickers"][-1]
-    try:
-        df_detail, note_principal, secteur_utilise = analyze_ticker(dernier)
-        info = yf.Ticker(dernier).info
-        nom_complet = info.get('shortName', dernier)
-        prix_actuel = get_last_price(dernier)
-        variation_3mois, hausse = get_price_variation(dernier, "3mo")
-        analyse = mini_analyse(note_principal)
-
-        with st.container():
-            st.markdown(f"#### {nom_complet} ({dernier})")
-            st.write(f"**Secteur utilisé :** {secteur_utilise}")
-            st.write(f"**Prix actuel :** {prix_actuel if prix_actuel is not None else 'Non dispo'} $")
-            if variation_3mois is not None:
-                fleche = "🔺" if hausse else "🔻"
-                st.write(f"**Variation 3 mois :** {fleche} {abs(variation_3mois)} %")
-            else:
-                st.write("**Variation 3 mois :** Non dispo")
-            st.write(f"**Mini-analyse :** {analyse}")
-            st.dataframe(df_detail, use_container_width=True)
-            st.markdown(f"[Voir sur Yahoo Finance](https://finance.yahoo.com/quote/{dernier})")
-    except Exception:
-        st.warning("Impossible de récupérer les données détaillées.")
+st.markdown("### Classement des entreprises")
+if not df_notes.empty and df_notes["Note sur 20"].apply(lambda x: isinstance(x, (float, int))).any():
+    styled_df = df_notes.style.applymap(color_note, subset=["Note sur 20"])
+    st.dataframe(styled_df, use_container_width=True, height=280)
 else:
-    st.info("Ajoutez un ou plusieurs tickers pour commencer la comparaison.")
+    st.dataframe(df_notes, use_container_width=True)
+st.caption("Clique sur une entreprise ci-dessous pour afficher ses détails.")
 
+# ----------- SÉLECTION DE L'ENTREPRISE POUR VOIR LE DÉTAIL -----------
+for i, row in df_notes.iterrows():
+    if st.button(f"Voir détails {row['Entreprise']}", key=f"show_{row['Entreprise']}"):
+        st.session_state["selected_ticker"] = row["Entreprise"]
+
+# ----------- AFFICHAGE DES DÉTAILS POUR LE TICKER SÉLECTIONNÉ -----------
+if st.session_state["selected_ticker"]:
+    ticker = st.session_state["selected_ticker"]
+    manual_inputs = st.session_state["manual_inputs"].get(ticker, {})
+    sector_override = st.session_state["sector_override"].get(ticker, None)
+    df_detail, note, secteur, missing = analyze_ticker(ticker, sector_override, manual_inputs)
+    info = yf.Ticker(ticker).info
+    nom_complet = info.get('shortName', ticker)
+    prix_actuel = get_last_price(ticker)
+    variation_3mois, hausse = get_price_variation(ticker, "3mo")
+    analyse = mini_analyse(note)
+
+    st.markdown(f"#### {nom_complet} ({ticker})")
+    # --- SÉLECTEUR SECTEUR S'IL MANQUE ---
+    if info.get("sector", None) not in SECTOR_BENCHMARKS:
+        secteur_selected = st.selectbox(
+            f"Secteur non reconnu pour {ticker}. Choisis un secteur :",
+            options=list(SECTOR_BENCHMARKS.keys()),
+            key=f"sector_select_{ticker}",
+            index=0 if sector_override is None else list(SECTOR_BENCHMARKS.keys()).index(sector_override) if sector_override in SECTOR_BENCHMARKS else 0
+        )
+        st.session_state["sector_override"][ticker] = secteur_selected
+        secteur = secteur_selected
+
+    st.write(f"**Secteur utilisé :** {secteur}")
+    st.write(f"**Prix actuel :** {prix_actuel if prix_actuel is not None else 'Non dispo'} $")
+    if variation_3mois is not None:
+        fleche = "🔺" if hausse else "🔻"
+        st.write(f"**Variation 3 mois :** {fleche} {abs(variation_3mois)} %")
+    else:
+        st.write("**Variation 3 mois :** Non dispo")
+    st.write(f"**Mini-analyse :** {analyse}")
+
+    # --- INPUTS MANQUANTS SI BESOIN ---
+    if len(missing) > 0:
+        with st.form(key=f"manquants_{ticker}"):
+            inputs = {}
+            for (lab, defval, exemple) in missing:
+                value = st.number_input(
+                    f"Valeur manquante ou douteuse pour {lab} ({ticker}), saisis-la ({exemple}) :",
+                    key=f"{ticker}_{lab}_input",
+                    value=float(defval)
+                )
+                inputs[lab] = value
+            valider = st.form_submit_button("Valider ces valeurs")
+            if valider:
+                st.session_state["manual_inputs"][ticker] = {**manual_inputs, **inputs}
+                st.experimental_rerun()
+    st.dataframe(df_detail, use_container_width=True)
+    st.markdown(f"[Voir sur Yahoo Finance](https://finance.yahoo.com/quote/{ticker})")
